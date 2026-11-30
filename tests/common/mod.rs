@@ -1,6 +1,8 @@
 //! Test fixture: a throwaway ssh-agent and ssh-keygen keys in a temp dir.
 #![allow(dead_code)]
 
+pub mod relay;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

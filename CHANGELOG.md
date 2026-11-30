@@ -18,5 +18,12 @@
 - Binary object format (TLV) shared by all signed objects. The signature field
   is tag 0xff so it is always last and covers optional fields too; an earlier
   draft used 0x7f, which would have left optional fields unsigned.
+- Nostr transport: NIP-01 events (own serializer, since NIP-01 escapes fewer
+  characters than generic JSON), NIP-44 v2 checked against all official
+  vectors, NIP-59 gift wrap checked against the NIP's worked example, a relay
+  client with NIP-42 auth, and a reconnecting relay pool. Unwrapping refuses a
+  rumor whose author is not the seal signer. TLS via rustls with ring, no
+  OpenSSL. Default public relays are ones that accept kind 1059 today
+  (relay.damus.io answered 503 to WebSocket upgrades when tested).
 - Local store under `$XDG_DATA_HOME/tincan`; secrets are 0600 and tincan
   refuses to use one that group or others can read.
