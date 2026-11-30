@@ -278,9 +278,16 @@ serialiser.
 ```
 envelope  = magic "TCN" version:u8 fields signature
 fields    = *( tag:u8 length:varint value )      tags strictly ascending, each at most once
-signature = 64 bytes BIP-340 Schnorr by the sender's transport key over
-            SHA-256("tincan/envelope/v1" || magic || version || fields)
+signature = tag 0xff, length, 64 bytes BIP-340 Schnorr by the sender's transport key over
+            SHA-256("tincan/envelope/v1" || 0x00 || magic || version || fields)
 ```
+
+The same encoding is used for every signed tincan object (agent certificates,
+enrolment requests, engagements). The signature field always has tag 0xff:
+being the highest tag it is always last and covers every byte before it,
+optional fields included, and it is never treated as optional. Agent-key
+signatures hash a per-object domain string, a NUL byte, then the signed bytes.
+Principal signatures use SSHSIG with a per-object namespace instead.
 
 `varint` is unsigned LEB128, at most 4 bytes. Tags 0x00 to 0x7F are critical: a
 receiver that does not know one rejects the envelope. Tags 0x80 to 0xFF are
