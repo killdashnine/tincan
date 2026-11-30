@@ -1,0 +1,29 @@
+[package]
+name = "tincan-agent"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "A private line between your agent and theirs: signed agreements, end-to-end encrypted agent-to-agent messaging over Nostr"
+repository = "https://github.com/killdashnine/tincan"
+readme = "README.md"
+keywords = ["mcp", "agents", "nostr", "encryption", "ssh"]
+categories = ["command-line-utilities", "cryptography"]
+publish = false
+
+[lib]
+name = "tincan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tincan"
+path = "src/main.rs"
+
+[dependencies]
+ed25519-dalek = { version = "3", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
