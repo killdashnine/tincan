@@ -57,11 +57,14 @@ async fn serve(
     let (mut tx, mut rx) = ws.split();
     let mut feed = live.subscribe();
     let mut subs: Vec<(String, Filter)> = Vec::new();
-    let mut authed: Option<String> = None;
+    let mut authed: std::collections::HashSet<String> = std::collections::HashSet::new();
     if require_auth {
         let _ = tx.send(Message::text(json!(["AUTH", challenge]).to_string())).await;
     }
-    let visible = |e: &Event, authed: &Option<String>| !require_auth || e.kind != 1059 || authed.as_deref() == e.tag("p");
+    // NIP-42: one connection may authenticate several keys.
+    let visible = |e: &Event, authed: &std::collections::HashSet<String>| {
+        !require_auth || e.kind != 1059 || e.tag("p").is_some_and(|p| authed.contains(p))
+    };
     loop {
         tokio::select! {
             frame = rx.next() => {
@@ -72,7 +75,7 @@ async fn serve(
                         let Ok(event) = serde_json::from_value::<Event>(v[1].clone()) else { continue };
                         let (ok, msg) = if event.verify().is_err() {
                             (false, "invalid: bad signature".to_owned())
-                        } else if require_auth && event.kind == 1059 && authed.is_none() {
+                        } else if require_auth && event.kind == 1059 && authed.is_empty() {
                             (false, "auth-required: gift wraps need auth".to_owned())
                         } else {
                             events.lock().unwrap().push(event.clone());
@@ -84,7 +87,7 @@ async fn serve(
                     Some("REQ") => {
                         let sub = v[1].as_str().unwrap_or("").to_owned();
                         let filter = Filter::from_json(&v[2]);
-                        if require_auth && filter.kinds.contains(&1059) && authed.is_none() {
+                        if require_auth && filter.kinds.contains(&1059) && authed.is_empty() {
                             let _ = tx.send(Message::text(json!(["CLOSED", sub, "auth-required: log in first"]).to_string())).await;
                             continue;
                         }
@@ -102,7 +105,7 @@ async fn serve(
                         let ok = event.verify().is_ok() && event.kind == 22242
                             && event.tag("challenge") == Some(challenge.as_str()) && event.tag("relay") == Some(url.as_str());
                         if ok {
-                            authed = Some(event.pubkey.clone());
+                            authed.insert(event.pubkey.clone());
                         }
                         let _ = tx.send(Message::text(json!(["OK", event.id, ok, if ok { "" } else { "invalid: bad auth" }]).to_string())).await;
                     }

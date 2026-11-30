@@ -25,5 +25,10 @@
   rumor whose author is not the seal signer. TLS via rustls with ring, no
   OpenSSL. Default public relays are ones that accept kind 1059 today
   (relay.damus.io answered 503 to WebSocket upgrades when tested).
+- Engagements: record signed by both principals over SSHSIG
+  (`tincan-engagement@v1`), per-engagement transport keys bound to agent certs,
+  invite codes, join requests authenticated with HMAC over the invite secret,
+  safety numbers, and pairing over Nostr. Commands: `invite`, `accept`,
+  `engagements`, `engagement show`. Envelope format (design 7.1) included.
 - Local store under `$XDG_DATA_HOME/tincan`; secrets are 0600 and tincan
   refuses to use one that group or others can read.
