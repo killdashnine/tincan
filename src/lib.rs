@@ -4,9 +4,12 @@
 pub mod agent_key;
 pub mod base64;
 pub mod cert;
+pub mod engagement;
+pub mod envelope;
 pub mod hex;
 pub mod nip44;
 pub mod nostr;
+pub mod pairing;
 pub mod ssh;
 pub mod store;
 pub mod tlv;

@@ -235,6 +235,11 @@ is needed. Short human-typeable codes would need one and are not in v1.
   to every engagement that agent was in.
 - **Expiry.** After `not_after` nothing is sent or accepted. No grace period.
 
+**v1 status.** Revoke and expiry are implemented. Amendments, agent
+revocation, and adding an agent to an existing engagement are not yet; until
+then each party takes part with the one agent that paired, and a change of
+terms means a new engagement.
+
 ## 6. Transport: Nostr
 
 Each message is a NIP-59 gift wrap:
@@ -334,6 +339,12 @@ After an accepted envelope is written to disk, the receiving agent sends a
 receipt (kind 2) whose body is the received envelope hash. The receipt is
 written first and sent second, so a receipt always means "stored".
 
+Receipts have sequence 0 and are outside the sender's chain. Text and
+revocation envelopes are retransmitted until receipted; receipts are not, so a
+chained receipt that got lost would leave a gap that blocks the chain forever.
+A duplicate text is answered with a fresh receipt instead, which covers lost
+receipts.
+
 Field 0x06 chains each sender's envelopes. Field 0x07 cross-links them to the
 other party's chain. Together with receipts that gives a causal graph in which
 nobody can drop, insert or reorder a message without the other side's copy
@@ -348,10 +359,10 @@ work agreements, being able to prove what was said is the feature.
 
 ### 7.4 Chunks and attachments
 
-Bodies above 32 KiB are split into kind-3 chunks of at most 32 KiB, each a full
-signed envelope with its own sequence number. The last chunk carries the
-SHA-256 of the reassembled body. The engagement policy caps the total body size
-(default 256 KiB). Attachments travel as part of a text message body (a
+v1 caps a message body at 32 KiB, which fits one gift wrap, and does not
+chunk; the agent is told to split longer messages. Planned: bodies above 32 KiB
+split into kind-3 chunks of at most 32 KiB, each a full signed envelope with its
+own sequence number, the last carrying the SHA-256 of the reassembled body. Attachments travel as part of a text message body (a
 length-prefixed list of name, media type, bytes) and are off by default. Large
 files over an encrypted blob store are future work.
 
@@ -376,11 +387,11 @@ Each engagement carries a policy. Defaults are strict.
 | Setting | Default | Meaning |
 |---|---|---|
 | `send` | `confirm` | `confirm`: a human approves each outbound message. `auto`: agents send within the limits below |
-| `max_body` | 256 KiB | Per message after reassembly |
+| `max_body` | 32 KiB | Per message (also the v1 maximum) |
 | `max_rate` | 30 / min / agent | Outbound and inbound |
 | `turn_budget` | 20 | Messages per thread without a human touching it; then sending pauses until a human resumes |
 | `attachments` | off | Inline attachments allowed |
-| `deny_terms` | empty | Strings or regexes that must never be sent, e.g. names of your other clients, internal hostnames |
+| `deny_terms` | empty | Strings that must never be sent, e.g. names of your other clients, internal hostnames. Kept locally by each party (a global list plus one per engagement) and never part of the record: sharing them would leak exactly the names they protect |
 | `guard` | on | Built-in secret and personal-data detection |
 
 **Outbound.** Before a message is queued:

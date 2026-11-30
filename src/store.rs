@@ -10,6 +10,7 @@
 
 use crate::agent_key::AgentSecret;
 use crate::cert::{self, AgentCert};
+use crate::engagement::Signed;
 use crate::ssh::PublicKey;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -25,6 +26,8 @@ pub enum Error {
     AgentExists(String),
     NoSuchAgent(String),
     PrincipalMismatch { stored: String, offered: String },
+    NoSuchEngagement(String),
+    Ambiguous(String),
 }
 
 impl std::fmt::Display for Error {
@@ -38,6 +41,8 @@ impl std::fmt::Display for Error {
             Error::Corrupt(p, why) => write!(f, "{}: {why}", p.display()),
             Error::AgentExists(n) => write!(f, "agent {n:?} already exists on this host"),
             Error::NoSuchAgent(n) => write!(f, "no agent {n:?} on this host"),
+            Error::NoSuchEngagement(q) => write!(f, "no engagement matches {q:?} (see tincan engagements)"),
+            Error::Ambiguous(q) => write!(f, "{q:?} matches several engagements; use more of the id"),
             Error::PrincipalMismatch { stored, offered } => {
                 write!(f, "this host belongs to principal {stored}, not {offered}")
             }
@@ -60,6 +65,17 @@ pub struct LocalAgent {
     pub name: String,
     pub secret: AgentSecret,
     pub cert: Option<AgentCert>,
+    /// The certificate as stored, for passing on to peers.
+    pub cert_text: Option<String>,
+}
+
+/// An engagement stored on this host: the signed record, which local agent
+/// takes part, and that agent's transport key for it.
+pub struct LocalEngagement {
+    pub signed: Signed,
+    pub agent: String,
+    pub transport: AgentSecret,
+    pub dir: PathBuf,
 }
 
 impl Store {
@@ -143,12 +159,14 @@ impl Store {
         bytes.fill(0);
         let secret = secret.map_err(|e| Error::Corrupt(path, e.to_string()))?;
         let cert_path = dir.join("cert");
-        let cert = match fs::read_to_string(&cert_path) {
-            Ok(text) => Some(AgentCert::parse(&text).map_err(|e| Error::Corrupt(cert_path, e.to_string()))?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        let (cert, cert_text) = match fs::read_to_string(&cert_path) {
+            Ok(text) => {
+                (Some(AgentCert::parse(&text).map_err(|e| Error::Corrupt(cert_path, e.to_string()))?), Some(text.trim().to_owned()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
             Err(e) => return Err(Error::Io(cert_path, e)),
         };
-        Ok(LocalAgent { name: name.to_owned(), secret, cert })
+        Ok(LocalAgent { name: name.to_owned(), secret, cert, cert_text })
     }
 
     pub fn agent_names(&self) -> Result<Vec<String>, Error> {
@@ -181,6 +199,90 @@ impl Store {
     }
 }
 
+impl Store {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn engagement_dir(&self, id: &[u8; 16]) -> PathBuf {
+        self.root.join("engagements").join(crate::hex::encode(id))
+    }
+
+    /// Stores a complete engagement and our transport key for it.
+    pub fn save_engagement(&self, signed: &Signed, agent: &str, transport: &AgentSecret) -> Result<(), Error> {
+        let dir = self.engagement_dir(&signed.record.id());
+        self.private_dir(&self.root.join("engagements"))?;
+        self.private_dir(&dir)?;
+        let bytes = signed.to_bytes().map_err(|e| Error::Corrupt(dir.clone(), e.to_string()))?;
+        write_replace(&dir.join("engagement"), &bytes, 0o600)?;
+        write_replace(&dir.join("agent"), agent.as_bytes(), 0o600)?;
+        let mut secret = transport.to_bytes();
+        let written = write_replace(&dir.join("transport"), &secret, 0o600);
+        secret.fill(0);
+        written
+    }
+
+    pub fn engagement_ids(&self) -> Result<Vec<[u8; 16]>, Error> {
+        let dir = self.root.join("engagements");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::Io(dir, e)),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(io_err(&dir))?;
+            if let Some(id) = entry.file_name().to_str().and_then(crate::hex::decode_array::<16>) {
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    pub fn engagement(&self, id: &[u8; 16]) -> Result<LocalEngagement, Error> {
+        let dir = self.engagement_dir(id);
+        check_private(&dir)?;
+        let path = dir.join("engagement");
+        let bytes = fs::read(&path).map_err(io_err(&path))?;
+        let signed = Signed::parse(&bytes).map_err(|e| Error::Corrupt(path.clone(), e.to_string()))?;
+        if !signed.is_complete() {
+            return Err(Error::Corrupt(path, "engagement lacks the second signature".into()));
+        }
+        let agent_path = dir.join("agent");
+        let agent = fs::read_to_string(&agent_path).map_err(io_err(&agent_path))?;
+        let key_path = dir.join("transport");
+        check_private(&key_path)?;
+        let raw = fs::read(&key_path).map_err(io_err(&key_path))?;
+        let mut bytes: [u8; 32] =
+            raw.as_slice().try_into().map_err(|_| Error::Corrupt(key_path.clone(), "transport key is not 32 bytes".into()))?;
+        let transport = AgentSecret::from_bytes(&bytes);
+        bytes.fill(0);
+        let transport = transport.map_err(|e| Error::Corrupt(key_path, e.to_string()))?;
+        Ok(LocalEngagement { signed, agent: agent.trim().to_owned(), transport, dir })
+    }
+
+    /// Finds an engagement by id, id prefix (hex) or exact label.
+    pub fn find_engagement(&self, query: &str) -> Result<LocalEngagement, Error> {
+        let mut matches = Vec::new();
+        for id in self.engagement_ids()? {
+            let hex = crate::hex::encode(&id);
+            if hex.starts_with(query) {
+                matches.push(id);
+                continue;
+            }
+            if self.engagement(&id).is_ok_and(|e| e.signed.record.terms.label == query) {
+                matches.push(id);
+            }
+        }
+        match matches.as_slice() {
+            [id] => self.engagement(id),
+            [] => Err(Error::NoSuchEngagement(query.to_owned())),
+            _ => Err(Error::Ambiguous(query.to_owned())),
+        }
+    }
+}
+
 pub fn fingerprint(key: &PublicKey) -> String {
     key.fingerprint().unwrap_or_else(|e| format!("<{e}>"))
 }
@@ -198,6 +300,11 @@ fn write_new(path: &Path, data: &[u8], mode: u32) -> Result<(), Error> {
     let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(path).map_err(io_err(path))?;
     file.write_all(data).map_err(io_err(path))?;
     file.sync_all().map_err(io_err(path))
+}
+
+/// Replaces a private (0600) file atomically.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<(), Error> {
+    write_replace(path, data, 0o600)
 }
 
 /// Replaces a file atomically via a temporary file in the same directory.

@@ -5,6 +5,7 @@ use tincan::cert::{self, AgentCert, EnrolmentRequest};
 use tincan::ssh::PublicKey;
 use tincan::ssh::agent::Agent;
 use tincan::store::{self, Store};
+use tincan::{engagement, pairing};
 
 const USAGE: &str = "\
 usage: tincan <command>
@@ -20,13 +21,27 @@ agents:
   agent install CERT               install a certificate for an agent created here
   agent list                       list this host's agents
   verify CERT                      check a certificate and show what it says
+engagements:
+  invite --label TEXT [--days N] [--relays URL,URL] [--auto] [--turn-budget N]
+         [--max-bytes N] [--agent NAME] [--wait-minutes N] [--yes]
+                                   propose an engagement; prints a code for the other
+                                   party and waits for them to accept
+  accept CODE [--agent NAME] [--wait-minutes N] [--yes]
+                                   accept an invite code
+  engagements                      list engagements
+  engagement show ENGAGEMENT       details and safety number (ENGAGEMENT: label or id prefix)
 
   --version                        print the version
 ";
 
-const DEFAULT_DAYS: u64 = 90;
+/// Public relays that accepted and served gift wraps (kind 1059) when tested.
+const DEFAULT_RELAYS: &[&str] = &["wss://nos.lol", "wss://nostr.mom", "wss://offchain.pub"];
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const DEFAULT_DAYS: u64 = 90;
+/// Options that take no value.
+const SWITCHES: &[&str] = &["auto", "yes"];
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 struct Args {
     positional: Vec<String>,
@@ -45,6 +60,12 @@ impl Args {
                 if !allowed.contains(&flag) {
                     return Err(format!("unknown option --{flag}"));
                 }
+                if SWITCHES.contains(&flag) {
+                    if flags.insert(flag.to_owned(), String::new()).is_some() {
+                        return Err(format!("--{flag} given twice"));
+                    }
+                    continue;
+                }
                 let value = it.next().ok_or_else(|| format!("--{flag} needs a value"))?;
                 if flags.insert(flag.to_owned(), value.clone()).is_some() {
                     return Err(format!("--{flag} given twice"));
@@ -58,6 +79,17 @@ impl Args {
 
     fn flag(&self, name: &str) -> Option<&str> {
         self.flags.get(name).map(String::as_str)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.flags.contains_key(name)
+    }
+
+    fn number(&self, name: &str, default: u64) -> std::result::Result<u64, String> {
+        match self.flag(name) {
+            None => Ok(default),
+            Some(v) => v.parse().map_err(|_| format!("--{name} expects a number, got {v:?}")),
+        }
     }
 
     fn days(&self) -> std::result::Result<u64, String> {
@@ -262,10 +294,155 @@ fn verify(args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn ask(question: &str, yes: bool) -> bool {
+    if yes {
+        eprintln!("{question} yes (--yes)");
+        return true;
+    }
+    eprint!("{question} [y/N] ");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y" | "yes")
+}
+
+fn show_peer(peer: &pairing::Peer) {
+    eprintln!("\n  engagement     {}", peer.label);
+    eprintln!("  other party    {}", store::fingerprint(peer.principal));
+    eprintln!("  their agents   {}", peer.agents.join(", "));
+    if let Some(n) = &peer.safety_number {
+        eprintln!("  safety number  {n}");
+        eprintln!("\n  Compare the safety number with the other person (a call is best).");
+        eprintln!("  It must be identical on both screens.");
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
+}
+
+fn invite(args: &Args) -> Result<()> {
+    let label = args.flag("label").ok_or("invite needs --label, e.g. --label \"Billing API integration\"")?;
+    let store = Store::open_default()?;
+    let local = pairing::Local::load(&store, args.flag("agent"))?;
+    let mut ssh = Agent::from_env()?;
+    require_in_agent(&mut ssh, &local.principal)?;
+    let relays: Vec<String> = match args.flag("relays") {
+        Some(list) => list.split(',').map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()).collect(),
+        None => DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect(),
+    };
+    let now = now()?;
+    let policy = engagement::Policy {
+        send: if args.has("auto") { engagement::SendMode::Auto } else { engagement::SendMode::Confirm },
+        max_body: u32::try_from(args.number("max-bytes", engagement::Policy::default().max_body.into())?)
+            .map_err(|_| "--max-bytes too large")?,
+        turn_budget: u32::try_from(args.number("turn-budget", 20)?).map_err(|_| "--turn-budget too large")?,
+    };
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).map_err(|e| format!("random: {e}"))?;
+    let terms = engagement::Terms { id, label: label.to_owned(), not_before: now, not_after: now + args.days()? * 86_400, relays, policy };
+    terms.validate()?;
+    let wait = std::time::Duration::from_secs(args.number("wait-minutes", 30)? * 60);
+    let yes = args.has("yes");
+    let signed = runtime()?.block_on(pairing::invite(
+        &store,
+        &mut ssh,
+        local,
+        terms,
+        wait,
+        |code| {
+            eprintln!("Send this code to the other party over a channel you trust (it works once, for 24 hours):\n");
+            println!("{code}");
+            eprintln!("\nWaiting for them to run: tincan accept <code>   (Ctrl-C to give up)");
+        },
+        |peer| {
+            show_peer(peer);
+            ask("\nAccept this party into the engagement?", yes)
+        },
+    ))?;
+    eprintln!("\nengagement {} is active ({}).", signed.record.terms.label, engagement::id_hex(&signed.record.id()));
+    Ok(())
+}
+
+fn accept(args: &Args) -> Result<()> {
+    let [code] = args.positional.as_slice() else {
+        return Err("accept needs the invite code".into());
+    };
+    let invite = engagement::Invite::parse(code)?;
+    let store = Store::open_default()?;
+    let local = pairing::Local::load(&store, args.flag("agent"))?;
+    let mut ssh = Agent::from_env()?;
+    require_in_agent(&mut ssh, &local.principal)?;
+    let t = &invite.terms;
+    eprintln!("Invite from {}", store::fingerprint(&invite.inviter));
+    eprintln!("  engagement   {}", t.label);
+    eprintln!("  valid        {} to {}", utc(t.not_before), utc(t.not_after));
+    let mode = match t.policy.send {
+        engagement::SendMode::Confirm => "a human approves every message".to_owned(),
+        engagement::SendMode::Auto => {
+            format!("agents send on their own, up to {} messages per thread without a human", t.policy.turn_budget)
+        }
+    };
+    eprintln!("  sending      {mode}");
+    eprintln!("  max size     {} bytes per message", t.policy.max_body);
+    eprintln!("  relays       {}", t.relays.join(", "));
+    let yes = args.has("yes");
+    if !ask("Join?", yes) {
+        return Err("not joined".into());
+    }
+    let wait = std::time::Duration::from_secs(args.number("wait-minutes", 10)? * 60);
+    let signed = runtime()?.block_on(pairing::accept(&store, &mut ssh, local, &invite, wait, |peer| {
+        show_peer(peer);
+        ask("\nSign the engagement?", yes)
+    }))?;
+    eprintln!("\nengagement {} is active ({}).", signed.record.terms.label, engagement::id_hex(&signed.record.id()));
+    Ok(())
+}
+
+fn engagements() -> Result<()> {
+    let store = Store::open_default()?;
+    let principal = store.principal()?;
+    let ids = store.engagement_ids()?;
+    if ids.is_empty() {
+        println!("no engagements yet: tincan invite --label ..., or tincan accept <code>");
+    }
+    for id in ids {
+        let e = store.engagement(&id)?;
+        let r = &e.signed.record;
+        let other = match principal.as_ref().and_then(|p| r.side_of(p)) {
+            Some(side) => store::fingerprint(&r.party(side.other()).principal),
+            None => "?".into(),
+        };
+        let state = if r.check_time(now()?).is_ok() { format!("until {}", utc(r.terms.not_after)) } else { "expired".into() };
+        println!("{}  {}  with {other}  {state}", &engagement::id_hex(&id)[..12], r.terms.label);
+    }
+    Ok(())
+}
+
+fn engagement_show(args: &Args) -> Result<()> {
+    let [query] = args.positional.as_slice() else {
+        return Err("engagement show needs an engagement label or id".into());
+    };
+    let store = Store::open_default()?;
+    let e = store.find_engagement(query)?;
+    let r = &e.signed.record;
+    println!("engagement     {}", r.terms.label);
+    println!("id             {}", engagement::id_hex(&r.id()));
+    println!("valid          {} to {}", utc(r.terms.not_before), utc(r.terms.not_after));
+    println!("sending        {:?}, turn budget {}, max {} bytes", r.terms.policy.send, r.terms.policy.turn_budget, r.terms.policy.max_body);
+    println!("relays         {}", r.terms.relays.join(", "));
+    for (name, party) in [("inviter", &r.inviter), ("joiner", &r.joiner)] {
+        let agents: Vec<String> = party.agents.iter().map(|b| b.cert.name.clone()).collect();
+        println!("{name:<14} {}  agents: {}", store::fingerprint(&party.principal), agents.join(", "));
+    }
+    println!("safety number  {}", r.safety_number()?);
+    println!("our agent      {}", e.agent);
+    Ok(())
+}
+
 fn run(raw: &[String]) -> std::result::Result<Result<()>, String> {
     let words: Vec<&str> = raw.iter().map(String::as_str).collect();
     let (command, rest): (Vec<&str>, &[String]) = match words.as_slice() {
         ["agent", sub, ..] => (vec!["agent", *sub], &raw[2..]),
+        ["engagement", sub, ..] => (vec!["engagement", *sub], &raw[2..]),
         [cmd, ..] => (vec![*cmd], &raw[1..]),
         [] => return Err(String::new()),
     };
@@ -277,6 +454,12 @@ fn run(raw: &[String]) -> std::result::Result<Result<()>, String> {
         ["agent", "install"] => agent_install(&Args::parse(rest, &[])?),
         ["agent", "list"] if rest.is_empty() => agent_list(),
         ["verify"] => verify(&Args::parse(rest, &[])?),
+        ["invite"] => {
+            invite(&Args::parse(rest, &["label", "days", "relays", "auto", "turn-budget", "max-bytes", "agent", "wait-minutes", "yes"])?)
+        }
+        ["accept"] => accept(&Args::parse(rest, &["agent", "wait-minutes", "yes"])?),
+        ["engagements"] if rest.is_empty() => engagements(),
+        ["engagement", "show"] => engagement_show(&Args::parse(rest, &[])?),
         ["--version" | "-V"] => {
             println!("tincan {}", env!("CARGO_PKG_VERSION"));
             Ok(())
