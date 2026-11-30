@@ -26,10 +26,36 @@ they emit". Your agent sends it through tincan after you approve the text, Bob
 gets a notification, his agent answers, and the reply lands back in your
 session. See the walkthrough in [docs/design.md](docs/design.md#0-how-it-looks-in-use).
 
-Status: design phase. See [docs/design.md](docs/design.md).
+Status: early. Works end to end; not audited. Expect the wire format to change
+before 1.0. See [docs/design.md](docs/design.md) for how it works and its limits.
+
+## Quickstart
+
+Both people do this once per machine. You need an Ed25519 SSH key in ssh-agent
+(`ssh-keygen -t ed25519`, or `-t ed25519-sk` for a security key, then `ssh-add`).
 
 ```
-cargo install tincan-agent      # not published yet
+cargo install --git https://github.com/killdashnine/tincan tincan-agent
+tincan init                          # your SSH key becomes your identity
+claude mcp add tincan -- tincan mcp  # Claude Code; Codex: [mcp_servers.tincan] command = "tincan", args = ["mcp"]
+```
+
+Then once per collaboration:
+
+```
+alice$ tincan invite --label "Billing API integration"
+       # prints a code; send it to Bob over Signal, mail, ...
+bob$   tincan accept <code>
+       # both see the other's key fingerprint and a safety number: compare them
+```
+
+From then on, in the agent session: "ask Bob's agent which payload version they
+emit". Useful commands next to the agent:
+
+```
+tincan engagements        tincan inbox        tincan outbox [approve ID]
+tincan send ENGAGEMENT "text"                 tincan engagement revoke ENGAGEMENT
+tincan deny-terms         # list names that must never be sent
 ```
 
 License: MIT.
