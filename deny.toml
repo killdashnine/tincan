@@ -10,11 +10,12 @@ yanked = "deny"
 
 [licenses]
 version = 2
-allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0"]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "CDLA-Permissive-2.0"]
 confidence-threshold = 0.9
 
 [bans]
-multiple-versions = "deny"
+# The TLS stack (ring, webpki-roots) pins older copies of a few crates.
+multiple-versions = "warn"
 wildcards = "deny"
 
 [sources]

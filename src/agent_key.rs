@@ -45,6 +45,7 @@ fn domain_digest(domain: &str, message: &[u8]) -> [u8; 32] {
 }
 
 /// An agent's secret key. Never leaves the agent's host.
+#[derive(Clone)]
 pub struct AgentSecret(SigningKey);
 
 impl AgentSecret {
@@ -81,6 +82,13 @@ impl AgentSecret {
         self.sign_raw(&domain_digest(domain, message), &aux)
     }
 
+    /// Signs a Nostr event id (NIP-01): plain BIP-340 over the 32-byte id.
+    /// The id is already a hash over a fixed structure, so no domain is added.
+    pub fn sign_event_id(&self, id: &[u8; 32]) -> Result<[u8; 64], Error> {
+        let aux = random::<32>()?;
+        self.sign_raw(id, &aux)
+    }
+
     /// Plain BIP-340 signing, exposed for the known-answer tests.
     fn sign_raw(&self, message: &[u8], aux: &[u8; 32]) -> Result<[u8; 64], Error> {
         self.0.sign_raw(message, aux).map(|s| s.to_bytes()).map_err(|_| Error::InvalidSecret)
@@ -103,11 +111,20 @@ impl AgentPublic {
     }
 
     pub fn to_hex(&self) -> String {
-        self.0.iter().map(|b| format!("{b:02x}")).collect()
+        crate::hex::encode(&self.0)
+    }
+
+    pub fn from_hex(text: &str) -> Result<Self, Error> {
+        let bytes: [u8; 32] = crate::hex::decode_array(text).ok_or(Error::InvalidPublicKey)?;
+        Self::from_bytes(&bytes)
     }
 
     pub fn verify(&self, domain: &str, message: &[u8], signature: &[u8; 64]) -> Result<(), Error> {
         self.verify_raw(&domain_digest(domain, message), signature)
+    }
+
+    pub fn verify_event_id(&self, id: &[u8; 32], signature: &[u8; 64]) -> Result<(), Error> {
+        self.verify_raw(id, signature)
     }
 
     fn verify_raw(&self, message: &[u8], signature: &[u8; 64]) -> Result<(), Error> {
