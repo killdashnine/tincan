@@ -18,6 +18,21 @@ pub fn socket_path(data_root: &std::path::Path) -> PathBuf {
     }
 }
 
+/// Unix socket paths are limited (108 bytes on Linux, 104 on macOS,
+/// including the terminating NUL). Fail with a clear message instead of the
+/// OS's "path must be shorter than SUN_LEN".
+pub fn check_socket_path(path: &std::path::Path) -> Result<(), BoxError> {
+    let len = path.as_os_str().len();
+    if len >= 104 {
+        return Err(format!(
+            "the daemon socket path {} is {len} bytes, over the Unix limit of 103; set XDG_RUNTIME_DIR (or XDG_DATA_HOME) to a shorter directory",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Sends one request and returns the `result`, or the daemon's error.
 pub async fn request(socket: &std::path::Path, request: Value) -> Result<Value, BoxError> {
     let stream = UnixStream::connect(socket).await?;
@@ -38,6 +53,7 @@ pub async fn request(socket: &std::path::Path, request: Value) -> Result<Value, 
 /// Connects to the daemon, starting it in the background if needed.
 pub async fn ensure_daemon(data_root: &std::path::Path) -> Result<PathBuf, BoxError> {
     let socket = socket_path(data_root);
+    check_socket_path(&socket)?;
     if request(&socket, json!({"op": "ping"})).await.is_ok() {
         return Ok(socket);
     }

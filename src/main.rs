@@ -40,6 +40,12 @@ messages:
   outbox                           messages your agents want to send, awaiting approval
   outbox approve ID | outbox reject ID
   deny-terms                       where to list terms that must never be sent
+transcripts:
+  transcript export ENGAGEMENT [--out FILE]
+                                   write a signed record of the whole conversation
+  transcript verify FILE [--openssh-dir DIR]
+                                   check a transcript offline; optionally write files
+                                   to re-check the identity signatures with ssh-keygen
 agents (MCP):
   mcp                              MCP server on stdio; add it to your agent, e.g.
                                    claude mcp add tincan -- tincan mcp
@@ -593,6 +599,75 @@ fn daemon() -> Result<()> {
     runtime()?.block_on(tincan::daemon::Daemon::run(store))
 }
 
+fn transcript_export(args: &Args) -> Result<()> {
+    let [query] = args.positional.as_slice() else {
+        return Err("transcript export needs an engagement label or id".into());
+    };
+    let store = Store::open_default()?;
+    let e = store.find_engagement(query)?;
+    let conv = tincan::messaging::Conversation::open(&store, &e.signed.record.id())?;
+    let envelopes: Vec<_> = conv.transcript()?.into_iter().map(|(_, env)| env).collect();
+    let text = tincan::transcript::export(&e.signed, &envelopes, now()?)?;
+    let slug: String =
+        e.signed.record.terms.label.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let out = args
+        .flag("out")
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}-{}.tincan-transcript", slug.trim_matches('-'), &utc(now().unwrap_or(0))[..10]));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&out).map_err(|e| format!("{out}: {e}"))?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    println!("wrote {out} ({} envelopes). Anyone can check it with: tincan transcript verify {out}", envelopes.len());
+    Ok(())
+}
+
+fn transcript_verify(args: &Args) -> Result<()> {
+    let [path] = args.positional.as_slice() else {
+        return Err("transcript verify needs a file".into());
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let report = tincan::transcript::verify(&text)?;
+    let r = &report.signed.record;
+    let name = |side: engagement::Side| match side {
+        engagement::Side::Inviter => "inviter",
+        engagement::Side::Joiner => "joiner",
+    };
+    println!("engagement     {}", r.terms.label);
+    println!("id             {}", engagement::id_hex(&r.id()));
+    println!("inviter        {}", store::fingerprint(&r.inviter.principal));
+    println!("joiner         {}", store::fingerprint(&r.joiner.principal));
+    println!("safety number  {}", r.safety_number()?);
+    println!("valid          {} to {}", utc(r.terms.not_before), utc(r.terms.not_after));
+    println!("exported       {}", utc(report.exported_at));
+    println!("signatures     engagement signed by both parties: ok\n");
+    for m in &report.messages {
+        let receipt = if m.receipted { "receipted" } else { "no receipt in this copy" };
+        let kind = match m.kind {
+            tincan::envelope::Kind::Revoke => " [ended the engagement]",
+            _ => "",
+        };
+        println!("[{}] {} {} #{} ({receipt}){kind}\n{}\n", utc(m.created_at_ms / 1000), name(m.side), m.agent, m.sequence, m.text);
+    }
+    for issue in &report.issues {
+        println!("issue: {issue}");
+    }
+    if report.rejected > 0 {
+        println!("{} envelope(s) failed verification and are not shown", report.rejected);
+    }
+    if let Some(dir) = args.flag("openssh-dir") {
+        std::fs::create_dir_all(dir)?;
+        for (name, data) in tincan::transcript::openssh_files(&report.signed)? {
+            std::fs::write(std::path::Path::new(dir).join(name), data)?;
+        }
+        println!("\nTo check the identity signatures with OpenSSH only, in {dir}:\n{}", tincan::transcript::openssh_commands());
+    }
+    if report.is_clean() {
+        println!("verified: {} message(s), all signatures and chains intact", report.messages.len());
+        Ok(())
+    } else {
+        Err("transcript verified with issues (see above)".into())
+    }
+}
+
 fn run(raw: &[String]) -> std::result::Result<Result<()>, String> {
     let words: Vec<&str> = raw.iter().map(String::as_str).collect();
     let (command, rest): (Vec<&str>, &[String]) = match words.as_slice() {
@@ -600,6 +675,7 @@ fn run(raw: &[String]) -> std::result::Result<Result<()>, String> {
         ["engagement", sub, ..] => (vec!["engagement", *sub], &raw[2..]),
         ["outbox", ..] => (vec!["outbox"], &raw[1..]),
         ["daemon", "stop"] => (vec!["daemon", "stop"], &raw[2..]),
+        ["transcript", sub, ..] => (vec!["transcript", *sub], &raw[2..]),
         [cmd, ..] => (vec![*cmd], &raw[1..]),
         [] => return Err(String::new()),
     };
@@ -625,6 +701,8 @@ fn run(raw: &[String]) -> std::result::Result<Result<()>, String> {
         ["mcp"] if rest.is_empty() => mcp(),
         ["daemon"] if rest.is_empty() => daemon(),
         ["daemon", "stop"] => daemon_stop(),
+        ["transcript", "export"] => transcript_export(&Args::parse(rest, &["out"])?),
+        ["transcript", "verify"] => transcript_verify(&Args::parse(rest, &["openssh-dir"])?),
         ["--version" | "-V"] => {
             println!("tincan {}", env!("CARGO_PKG_VERSION"));
             Ok(())
