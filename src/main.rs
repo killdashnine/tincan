@@ -1,3 +1,4 @@
+use serde_json::json;
 use std::collections::HashMap;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -5,7 +6,7 @@ use tincan::cert::{self, AgentCert, EnrolmentRequest};
 use tincan::ssh::PublicKey;
 use tincan::ssh::agent::Agent;
 use tincan::store::{self, Store};
-use tincan::{engagement, pairing};
+use tincan::{engagement, ipc, pairing};
 
 const USAGE: &str = "\
 usage: tincan <command>
@@ -30,6 +31,20 @@ engagements:
                                    accept an invite code
   engagements                      list engagements
   engagement show ENGAGEMENT       details and safety number (ENGAGEMENT: label or id prefix)
+  engagement revoke ENGAGEMENT [--reason TEXT]
+                                   end an engagement for both sides
+messages:
+  send ENGAGEMENT TEXT [--thread ID] [--reply-to ID]
+                                   send a message yourself (no approval needed)
+  inbox                            show and mark read unread messages
+  outbox                           messages your agents want to send, awaiting approval
+  outbox approve ID | outbox reject ID
+  deny-terms                       where to list terms that must never be sent
+agents (MCP):
+  mcp                              MCP server on stdio; add it to your agent, e.g.
+                                   claude mcp add tincan -- tincan mcp
+  daemon                           run the background daemon in the foreground
+  daemon stop                      stop the background daemon
 
   --version                        print the version
 ";
@@ -359,7 +374,7 @@ fn invite(args: &Args) -> Result<()> {
         },
     ))?;
     eprintln!("\nengagement {} is active ({}).", signed.record.terms.label, engagement::id_hex(&signed.record.id()));
-    Ok(())
+    start_messaging(&store)
 }
 
 fn accept(args: &Args) -> Result<()> {
@@ -394,7 +409,7 @@ fn accept(args: &Args) -> Result<()> {
         ask("\nSign the engagement?", yes)
     }))?;
     eprintln!("\nengagement {} is active ({}).", signed.record.terms.label, engagement::id_hex(&signed.record.id()));
-    Ok(())
+    start_messaging(&store)
 }
 
 fn engagements() -> Result<()> {
@@ -438,11 +453,153 @@ fn engagement_show(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Makes sure the daemon runs and knows about new engagements.
+fn start_messaging(store: &Store) -> Result<()> {
+    runtime()?.block_on(async {
+        let socket = ipc::ensure_daemon(store.root()).await?;
+        ipc::request(&socket, json!({"op": "reload"})).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })?;
+    eprintln!("the tincan daemon is running; your agents can use it via `tincan mcp`.");
+    Ok(())
+}
+
+fn daemon_request(request: serde_json::Value) -> Result<serde_json::Value> {
+    let store = Store::open_default()?;
+    runtime()?.block_on(async {
+        let socket = ipc::ensure_daemon(store.root()).await?;
+        ipc::request(&socket, request).await
+    })
+}
+
+fn engagement_revoke(args: &Args) -> Result<()> {
+    let [query] = args.positional.as_slice() else {
+        return Err("engagement revoke needs an engagement label or id".into());
+    };
+    if !ask(&format!("End engagement {query:?} for both sides? This cannot be undone."), false) {
+        return Err("not revoked".into());
+    }
+    daemon_request(json!({"op": "revoke", "engagement": query, "reason": args.flag("reason").unwrap_or("ended by the other party")}))?;
+    println!("revoked; the other party is being notified.");
+    Ok(())
+}
+
+fn send(args: &Args) -> Result<()> {
+    let [query, text] = args.positional.as_slice() else {
+        return Err("usage: tincan send ENGAGEMENT TEXT".into());
+    };
+    let r = daemon_request(
+        json!({"op": "send", "engagement": query, "text": text, "thread": args.flag("thread"), "reply_to": args.flag("reply-to"), "human": true}),
+    )?;
+    match r["status"].as_str() {
+        Some("sent") => {
+            println!("sent  message {}  thread {}", r["message_id"].as_str().unwrap_or("?"), r["thread"].as_str().unwrap_or("?"))
+        }
+        Some("refused") => return Err(format!("not sent: {}", r["findings"]).into()),
+        _ => println!("{r}"),
+    }
+    Ok(())
+}
+
+fn inbox() -> Result<()> {
+    let items = daemon_request(json!({"op": "inbox"}))?;
+    let items = items.as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        println!("no unread messages");
+    }
+    for item in items {
+        if let Some(reason) = item["revoked"].as_str() {
+            println!("== {}: ended by the other party: {reason}\n", item["label"].as_str().unwrap_or(""));
+            continue;
+        }
+        let m = &item["message"];
+        println!(
+            "== {}  from {}  ({})\n   thread {}  id {}\n{}\n",
+            item["label"].as_str().unwrap_or(""),
+            m["from"].as_str().unwrap_or(""),
+            utc(m["sent_at_ms"].as_u64().unwrap_or(0) / 1000),
+            m["thread"].as_str().unwrap_or(""),
+            m["id"].as_str().unwrap_or(""),
+            m["text"].as_str().unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+fn outbox(args: &Args) -> Result<()> {
+    let list = daemon_request(json!({"op": "outbox"}))?;
+    let list = list.as_array().cloned().unwrap_or_default();
+    let find = |id: &str| list.iter().find(|o| o["id"] == id).cloned().ok_or_else(|| format!("no message {id} awaiting approval"));
+    match args.positional.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => {
+            if list.is_empty() {
+                println!("nothing awaiting approval");
+            }
+            for o in &list {
+                println!(
+                    "== {}  id {}  ({})\n{}\n",
+                    o["label"].as_str().unwrap_or(""),
+                    o["id"].as_str().unwrap_or(""),
+                    o["reason"].as_str().unwrap_or(""),
+                    o["text"].as_str().unwrap_or("")
+                );
+            }
+        }
+        ["approve", id] => {
+            let o = find(id)?;
+            let r = daemon_request(json!({"op": "approve", "engagement": o["engagement"], "id": id}))?;
+            println!("sent  message {}", r["message_id"].as_str().unwrap_or("?"));
+        }
+        ["reject", id] => {
+            let o = find(id)?;
+            daemon_request(json!({"op": "reject", "engagement": o["engagement"], "id": id}))?;
+            println!("rejected; not sent");
+        }
+        _ => return Err("usage: tincan outbox [approve ID | reject ID]".into()),
+    }
+    Ok(())
+}
+
+fn deny_terms() -> Result<()> {
+    let store = Store::open_default()?;
+    let path = store.root().join("deny-terms");
+    println!("Terms in {} are never sent, in any engagement (one per line, case-insensitive).", path.display());
+    println!("Per engagement: the file deny-terms in that engagement's directory under {}/engagements/.", store.root().display());
+    println!("These lists stay on this machine.");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let terms: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        println!("currently {} global term(s)", terms.len());
+    }
+    Ok(())
+}
+
+fn mcp() -> Result<()> {
+    let store = Store::open_default()?;
+    runtime()?.block_on(tincan::mcp::serve(store.root()))
+}
+
+fn daemon_stop() -> Result<()> {
+    let store = Store::open_default()?;
+    let socket = ipc::socket_path(store.root());
+    match runtime()?.block_on(ipc::request(&socket, json!({"op": "shutdown"}))) {
+        Ok(_) => println!("daemon stopped"),
+        Err(_) => println!("no daemon running"),
+    }
+    Ok(())
+}
+
+fn daemon() -> Result<()> {
+    let store = Store::open_default()?;
+    runtime()?.block_on(tincan::daemon::Daemon::run(store))
+}
+
 fn run(raw: &[String]) -> std::result::Result<Result<()>, String> {
     let words: Vec<&str> = raw.iter().map(String::as_str).collect();
     let (command, rest): (Vec<&str>, &[String]) = match words.as_slice() {
         ["agent", sub, ..] => (vec!["agent", *sub], &raw[2..]),
         ["engagement", sub, ..] => (vec!["engagement", *sub], &raw[2..]),
+        ["outbox", ..] => (vec!["outbox"], &raw[1..]),
+        ["daemon", "stop"] => (vec!["daemon", "stop"], &raw[2..]),
         [cmd, ..] => (vec![*cmd], &raw[1..]),
         [] => return Err(String::new()),
     };
@@ -460,6 +617,14 @@ fn run(raw: &[String]) -> std::result::Result<Result<()>, String> {
         ["accept"] => accept(&Args::parse(rest, &["agent", "wait-minutes", "yes"])?),
         ["engagements"] if rest.is_empty() => engagements(),
         ["engagement", "show"] => engagement_show(&Args::parse(rest, &[])?),
+        ["engagement", "revoke"] => engagement_revoke(&Args::parse(rest, &["reason"])?),
+        ["send"] => send(&Args::parse(rest, &["thread", "reply-to"])?),
+        ["inbox"] if rest.is_empty() => inbox(),
+        ["outbox"] => outbox(&Args::parse(rest, &[])?),
+        ["deny-terms"] if rest.is_empty() => deny_terms(),
+        ["mcp"] if rest.is_empty() => mcp(),
+        ["daemon"] if rest.is_empty() => daemon(),
+        ["daemon", "stop"] => daemon_stop(),
         ["--version" | "-V"] => {
             println!("tincan {}", env!("CARGO_PKG_VERSION"));
             Ok(())

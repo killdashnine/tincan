@@ -30,5 +30,15 @@
   invite codes, join requests authenticated with HMAC over the invite secret,
   safety numbers, and pairing over Nostr. Commands: `invite`, `accept`,
   `engagements`, `engagement show`. Envelope format (design 7.1) included.
+- Messaging: daemon holding relay connections, envelope acceptance rules (one
+  chain per sender, gaps held, duplicates re-receipted), receipts outside the
+  chain, retransmission with backoff until receipted, approval outbox, turn
+  budget for automatic sending, revocation, desktop notifications.
+- Guards: outbound secrets, payment data and local deny-terms are refused,
+  never silently edited; inbound text loses invisible and bidi characters.
+- MCP server (`tincan mcp`): engagements, send, inbox, wait, thread. Held
+  messages are approved through MCP elicitation where the client supports it,
+  else with `tincan outbox approve`. Inbound messages are framed with a random
+  boundary the content cannot forge.
 - Local store under `$XDG_DATA_HOME/tincan`; secrets are 0600 and tincan
   refuses to use one that group or others can read.

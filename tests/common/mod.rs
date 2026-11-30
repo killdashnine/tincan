@@ -1,6 +1,7 @@
 //! Test fixture: a throwaway ssh-agent and ssh-keygen keys in a temp dir.
 #![allow(dead_code)]
 
+pub mod hosts;
 pub mod relay;
 
 use std::path::{Path, PathBuf};
