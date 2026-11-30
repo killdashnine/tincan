@@ -18,4 +18,5 @@ pub mod pairing;
 pub mod ssh;
 pub mod store;
 pub mod tlv;
+pub mod transcript;
 pub mod transport;

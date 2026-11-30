@@ -40,5 +40,10 @@
   messages are approved through MCP elicitation where the client supports it,
   else with `tincan outbox approve`. Inbound messages are framed with a random
   boundary the content cannot forge.
+- Transcripts: `transcript export` writes the doubly signed engagement and
+  every stored envelope; `transcript verify` checks it offline (signatures,
+  bindings, per-sender chains, receipts) and reports gaps instead of hiding
+  them. `--openssh-dir` writes files to re-check the identity signatures with
+  `ssh-keygen -Y verify` alone.
 - Local store under `$XDG_DATA_HOME/tincan`; secrets are 0600 and tincan
   refuses to use one that group or others can read.

@@ -78,7 +78,7 @@ pub fn id_hex(id: &[u8; 16]) -> String {
 }
 
 /// Appends `u32 length || item` for each item.
-fn put_list(items: &[Vec<u8>]) -> Vec<u8> {
+pub fn put_list(items: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     for item in items {
         out.extend_from_slice(&(item.len() as u32).to_be_bytes());
@@ -87,7 +87,7 @@ fn put_list(items: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-fn get_list(mut data: &[u8], tag: u8) -> Result<Vec<&[u8]>, Error> {
+pub fn get_list(mut data: &[u8], tag: u8) -> Result<Vec<&[u8]>, Error> {
     let mut items = Vec::new();
     while !data.is_empty() {
         let len = data.get(..4).ok_or(tlv::Error::BadField(tag))?;
