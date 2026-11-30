@@ -77,6 +77,7 @@ impl Daemon {
     /// Runs until the process is killed.
     pub async fn run(store: Store) -> Result<(), BoxError> {
         let socket_path = ipc::socket_path(store.root());
+        ipc::check_socket_path(&socket_path)?;
         if let Some(dir) = socket_path.parent() {
             std::fs::DirBuilder::new().recursive(true).mode_private().create(dir)?;
         }
