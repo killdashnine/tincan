@@ -10,3 +10,13 @@
   Verified against OpenSSH's own SSHSIG vectors and byte-for-byte against
   `ssh-keygen -Y sign`.
 - `tincan keys` lists the agent keys usable as an identity.
+- Agent keys and certificates: secp256k1/BIP-340 agent keys (the Nostr key
+  type, so agents can sign relay events directly), enrolment requests with
+  proof of possession, and agent certificates signed by the principal over
+  SSHSIG (`tincan-agent@v1`). Remote hosts enrol without ever holding the
+  principal key. Commands: `init`, `agent new|certify|install|list`, `verify`.
+- Binary object format (TLV) shared by all signed objects. The signature field
+  is tag 0xff so it is always last and covers optional fields too; an earlier
+  draft used 0x7f, which would have left optional fields unsigned.
+- Local store under `$XDG_DATA_HOME/tincan`; secrets are 0600 and tincan
+  refuses to use one that group or others can read.
